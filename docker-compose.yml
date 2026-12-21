@@ -1,0 +1,118 @@
+version: "3.9"
+
+# Distributed CockroachDB v23.1 cluster (3 nodes) + HAProxy load balancer.
+# This satisfies the assignment requirement of 2-4 nodes.
+# Start:  docker compose up -d
+# Init:   docker compose exec roach1 /cockroach/cockroach sql --insecure --host=roach1:26257 -f /docker-entrypoint-initdb.d/init.sql
+# (init.sql is also mounted; see README for first-time init options)
+
+services:
+  roach1:
+    image: cockroachdb/cockroach:v23.1.11
+    container_name: roach1
+    hostname: roach1
+    command: start --insecure --join=roach1:26357,roach2:26357,roach3:26357 --listen-addr=roach1:26357 --advertise-addr=roach1:26357 --sql-addr=roach1:26257 --advertise-sql-addr=roach1:26257 --http-addr=roach1:8080 --store=/cockroach/cockroach-data --cache=.25 --max-sql-memory=.25
+    volumes:
+      - roach1-data:/cockroach/cockroach-data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "26260:26257"   # SQL (node 1 direct, for debug/failover tests)
+      - "8081:8080"     # Admin UI node 1
+    networks:
+      - roachnet
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health?ready=1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  roach2:
+    image: cockroachdb/cockroach:v23.1.11
+    container_name: roach2
+    hostname: roach2
+    command: start --insecure --join=roach1:26357,roach2:26357,roach3:26357 --listen-addr=roach2:26357 --advertise-addr=roach2:26357 --sql-addr=roach2:26257 --advertise-sql-addr=roach2:26257 --http-addr=roach2:8080 --store=/cockroach/cockroach-data --cache=.25 --max-sql-memory=.25
+    volumes:
+      - roach2-data:/cockroach/cockroach-data
+    ports:
+      - "26258:26257"   # SQL (node 2)
+      - "8082:8080"     # Admin UI node 2
+    networks:
+      - roachnet
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health?ready=1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  roach3:
+    image: cockroachdb/cockroach:v23.1.11
+    container_name: roach3
+    hostname: roach3
+    command: start --insecure --join=roach1:26357,roach2:26357,roach3:26357 --listen-addr=roach3:26357 --advertise-addr=roach3:26357 --sql-addr=roach3:26257 --advertise-sql-addr=roach3:26257 --http-addr=roach3:8080 --store=/cockroach/cockroach-data --cache=.25 --max-sql-memory=.25
+    volumes:
+      - roach3-data:/cockroach/cockroach-data
+    ports:
+      - "26259:26257"   # SQL (node 3)
+      - "8083:8080"     # Admin UI node 3
+    networks:
+      - roachnet
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health?ready=1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  # One-shot cluster initializer (runs cockroach init once)
+  cluster-init:
+    image: cockroachdb/cockroach:v23.1.11
+    container_name: cluster-init
+    depends_on:
+      roach1:
+        condition: service_started
+      roach2:
+        condition: service_started
+      roach3:
+        condition: service_started
+    entrypoint: ["/bin/sh", "-c"]
+    command: >
+      "until cockroach sql --insecure --host=roach1:26357 -e 'SELECT 1' >/dev/null 2>&1; do echo 'waiting for roach1...'; sleep 2; done;
+       cockroach init --insecure --host=roach1:26357 || true;
+       until cockroach sql --insecure --host=roach1:26257 -e 'SELECT 1' >/dev/null 2>&1; do echo 'waiting for sql...'; sleep 2; done;
+       cockroach sql --insecure --host=roach1:26257 -f /init/init.sql"
+    volumes:
+      - ./db/init:/init:ro
+    networks:
+      - roachnet
+    restart: "no"
+
+  haproxy:
+    image: haproxy:2.9
+    container_name: haproxy
+    depends_on:
+      - roach1
+      - roach2
+      - roach3
+    ports:
+      - "26257:26257"   # SQL through load balancer (primary app endpoint)
+      - "8404:8404"     # HAProxy stats
+    volumes:
+      - ./config/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks:
+      - roachnet
+    healthcheck:
+      test: ["CMD", "haproxy", "-c", "-f", "/usr/local/etc/haproxy/haproxy.cfg"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+networks:
+  roachnet:
+    driver: bridge
+
+volumes:
+  roach1-data:
+  roach2-data:
+  roach3-data:
